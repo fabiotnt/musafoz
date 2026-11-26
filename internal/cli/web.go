@@ -5,8 +5,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"math"
+	"runtime"
 	"strconv"
 	"strings"
+	"sync"
 
 	"github.com/spf13/cobra"
 
@@ -21,7 +25,10 @@ type webFlags struct {
 	output, metadata, videoSize, videoBitrate   string
 	imageSize, thumbSize, quality, thumbQuality int
 	frames                                      int
-	overwrite, skipExisting, noPreview          bool
+	frameSpacing                                float64
+	// threads bounds FFmpeg threads per content; set by web batch.
+	threads                            int
+	overwrite, skipExisting, noPreview bool
 }
 
 func (f *webFlags) register(cmd *cobra.Command) {
@@ -37,6 +44,7 @@ func (f *webFlags) register(cmd *cobra.Command) {
 		"maximum size of web videos as LONGxSHORT; portrait videos use it turned, so 1920x1080 is 1080p either way")
 	fl.StringVar(&f.videoBitrate, "video-bitrate", "5M", "maximum video bitrate, such as 5M or 4500k")
 	fl.IntVar(&f.frames, "frames", preview.DefaultFrames, fmt.Sprintf("frames of the video previews and mosaics, 1 to %d", preview.MaxFrames))
+	fl.Float64Var(&f.frameSpacing, "frame-spacing", 0.5, "target seconds between preview frames, so short videos get fewer frames (a 4 second video gets 8 at 0.5); 0 always uses --frames")
 	fl.BoolVar(&f.noPreview, "no-preview", false, "do not write covers, preview videos, and mosaics for videos")
 	fl.BoolVar(&f.overwrite, "overwrite", false, "replace existing outputs")
 	fl.BoolVar(&f.skipExisting, "skip-existing", false, "reuse finished content and finish content an interrupted run left, checking the recorded settings and the outputs in --output; needs --metadata")
@@ -71,6 +79,9 @@ func (f *webFlags) options(env Env, root *rootOptions) (stills.Output, stills.We
 	if f.frames < 1 || f.frames > preview.MaxFrames {
 		return stills.Output{}, o, fmt.Errorf("--frames must be 1 to %d", preview.MaxFrames)
 	}
+	if math.IsNaN(f.frameSpacing) || f.frameSpacing < 0 || f.frameSpacing > 60 {
+		return stills.Output{}, o, errors.New("--frame-spacing must be 0 to 60 seconds")
+	}
 	for name, q := range map[string]int{"--quality": f.quality, "--thumb-quality": f.thumbQuality} {
 		if _, err := imaging.ParseQuality(q); err != nil {
 			return stills.Output{}, o, fmt.Errorf("%s: %w", name, err)
@@ -90,15 +101,16 @@ func (f *webFlags) options(env Env, root *rootOptions) (stills.Output, stills.We
 	o.ImageMax, o.ThumbShort, o.ImageQuality, o.ThumbQuality = f.imageSize, f.thumbSize, f.quality, f.thumbQuality
 	o.Video.MaxLong, o.Video.MaxShort, o.Video.Bitrate = size.Width, size.Height, bitrate
 	o.MetadataDir, o.SkipExisting = f.metadata, f.skipExisting
+	o.Video.Threads = f.threads
 	if f.skipExisting && f.metadata == "" {
 		return stills.Output{}, o, errors.New("--skip-existing needs --metadata")
 	}
 	if !f.noPreview {
-		frames := f.frames
-		o.PreviewFrames = frames
+		frames, spacing, threads := f.frames, f.frameSpacing, f.threads
+		o.PreviewFrames, o.PreviewSpacing = frames, spacing
 		o.Preview = func(ctx context.Context, video string, overwrite bool) (string, string, string, error) {
 			res, err := preview.Run(ctx, preview.Options{
-				Input: video, Frames: frames, Overwrite: overwrite, Accel: media.AccelAuto,
+				Input: video, Frames: frames, MinSpacing: spacing, Concurrency: threads, Overwrite: overwrite, Accel: media.AccelAuto,
 				ResolveFFprobe: func(ctx context.Context) (string, error) {
 					r, err := resolveFFprobe(ctx, env, root)
 					return r.Path, err
@@ -174,6 +186,7 @@ func newWebCommand(env Env, root *rootOptions) *cobra.Command {
 	}
 	flags.register(cmd)
 	var jsonl bool
+	var jobs, threads int
 	batch := &cobra.Command{
 		Use:   "batch <list.txt>",
 		Short: "Make web copies of the sources listed in a text file",
@@ -191,11 +204,21 @@ func newWebCommand(env Env, root *rootOptions) *cobra.Command {
 			"  musafoz web batch sources.txt --output ./web --metadata ./meta --skip-existing --jsonl",
 		Args: cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			out, o, err := flags.options(env, root)
+			if jobs < 1 || jobs > 64 {
+				return errors.New("--jobs must be 1 to 64")
+			}
+			if threads < 0 || threads > 256 {
+				return errors.New("--threads must be 0 to 256")
+			}
+			flags.threads = batchThreads(jobs, threads, runtime.NumCPU())
+			batchEnv := env
+			batchEnv.Stderr = &webBatchLog{writer: env.Stderr}
+			out, o, err := flags.options(batchEnv, root)
 			if err != nil {
 				return err
 			}
-			r, done, err := newRunner(env, root, out, fetch.MaxVideoBytes, fetch.VideoTimeout)
+			o.Jobs = jobs
+			r, done, err := newRunner(batchEnv, root, out, fetch.MaxVideoBytes, fetch.VideoTimeout)
 			if err != nil {
 				return err
 			}
@@ -211,7 +234,7 @@ func newWebCommand(env Env, root *rootOptions) *cobra.Command {
 					fmt.Fprintf(env.Stdout, "%s\t%s\t%s\n", res.UUID, res.Status, source)
 				},
 				OnError: func(e *stills.LineError) {
-					fmt.Fprintf(env.Stderr, "error: %v\n", e)
+					fmt.Fprintf(batchEnv.Stderr, "error: %v\n", e)
 					if jsonl {
 						enc.Encode(webRecord{Line: e.Line, Source: e.Source, Status: "error", Error: e.Err.Error()})
 					}
@@ -221,6 +244,30 @@ func newWebCommand(env Env, root *rootOptions) *cobra.Command {
 		},
 	}
 	batch.Flags().BoolVar(&jsonl, "jsonl", false, "print one JSON object per list line on stdout")
+	batch.Flags().IntVar(&jobs, "jobs", 1, "contents converted at once; report lines may then come out of list order")
+	batch.Flags().IntVar(&threads, "threads", 0, "FFmpeg threads per content; 0 is the CPU count divided by --jobs, or FFmpeg's choice with one job")
 	cmd.AddCommand(batch)
 	return cmd
+}
+
+// webBatchLog serializes diagnostics from downloads, tool resolution, and
+// batch errors, including when the caller supplies a buffered writer.
+type webBatchLog struct {
+	mu     sync.Mutex
+	writer io.Writer
+}
+
+func (l *webBatchLog) Write(p []byte) (int, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.writer.Write(p)
+}
+
+// batchThreads returns the FFmpeg threads per content: threads when set,
+// else the CPUs shared by the jobs, or zero (FFmpeg's choice) for one job.
+func batchThreads(jobs, threads, cpus int) int {
+	if threads > 0 || jobs <= 1 {
+		return threads
+	}
+	return max(1, cpus/jobs)
 }

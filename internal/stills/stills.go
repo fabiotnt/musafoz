@@ -65,6 +65,39 @@ type Runner struct {
 	dirReady map[string]bool
 	// web holds the web results of this run by SHA-256.
 	web map[string]*WebResult
+	// sums serializes the work on one content within this process, so a
+	// content listed twice in a parallel batch is converted once.
+	sums map[string]*sumLock
+}
+
+type sumLock struct {
+	mu    sync.Mutex
+	users int
+}
+
+// lockSum holds the content with this SHA-256 until the returned function
+// is called.
+func (r *Runner) lockSum(sum string) func() {
+	r.mu.Lock()
+	if r.sums == nil {
+		r.sums = map[string]*sumLock{}
+	}
+	l := r.sums[sum]
+	if l == nil {
+		l = &sumLock{}
+		r.sums[sum] = l
+	}
+	l.users++
+	r.mu.Unlock()
+	l.mu.Lock()
+	return func() {
+		l.mu.Unlock()
+		r.mu.Lock()
+		if l.users--; l.users == 0 {
+			delete(r.sums, sum)
+		}
+		r.mu.Unlock()
+	}
 }
 
 type toolOnce struct {

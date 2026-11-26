@@ -44,16 +44,18 @@ func (e *InspectError) Unwrap() error { return e.Err }
 
 // Info is the result of inspecting a video file.
 type Info struct {
-	Path            string       `json:"path"`
-	SizeBytes       int64        `json:"size_bytes"`
-	Format          string       `json:"format"`
-	FormatLongName  string       `json:"format_long_name"`
-	DurationSeconds *float64     `json:"duration_seconds"`
-	DurationSource  string       `json:"duration_source"`
-	BitRate         *int64       `json:"bit_rate"`
-	Video           VideoStream  `json:"video"`
-	Audio           *AudioStream `json:"audio"`
-	Streams         StreamCounts `json:"streams"`
+	Path            string   `json:"path"`
+	SizeBytes       int64    `json:"size_bytes"`
+	Format          string   `json:"format"`
+	FormatLongName  string   `json:"format_long_name"`
+	DurationSeconds *float64 `json:"duration_seconds"`
+	DurationSource  string   `json:"duration_source"`
+	// StartSeconds is the container start time, usually zero.
+	StartSeconds float64      `json:"-"`
+	BitRate      *int64       `json:"bit_rate"`
+	Video        VideoStream  `json:"video"`
+	Audio        *AudioStream `json:"audio"`
+	Streams      StreamCounts `json:"streams"`
 	// CodecTags lists each stream's codec tag in index order, for example
 	// "avc1" or "mebx". It is used to check remuxes and is not printed.
 	CodecTags []string `json:"-"`
@@ -104,6 +106,10 @@ type VideoStream struct {
 	ColorTransfer  string `json:"-"`
 	ColorPrimaries string `json:"-"`
 	ColorSpace     string `json:"-"`
+	// LastFrameStart is the measured start of the last frame in
+	// presentation order, from the file start, or nil when it was not
+	// measured. See Info.LastFrameTime.
+	LastFrameStart *float64 `json:"-"`
 }
 
 // HDR reports a PQ (smpte2084) or HLG (arib-std-b67) transfer.
@@ -154,10 +160,22 @@ func parseSAR(s string) (int, int) {
 	return num, den
 }
 
-// LastFrameTime estimates the start time of the last video frame: the video
-// stream duration (or the container duration) minus one frame. Seeking past
-// it decodes nothing.
+// LastFrameTime returns the start time of the last video frame, rounded
+// down to milliseconds: the measured start when Inspect found one, else an
+// estimate, the video stream duration (or the container duration) minus one
+// frame. Seeking past it decodes nothing. The estimate alone can be well past
+// the last frame: an iPhone Live Photo clip can hold one frame for two
+// seconds, and an H.264 copy of it with B-frames declares a stream that much
+// longer than its last frame.
 func (info *Info) LastFrameTime() float64 {
+	est := info.estimatedLastFrameTime()
+	if m := info.Video.LastFrameStart; m != nil && *m < est {
+		est = *m
+	}
+	return math.Max(0, math.Floor(est*1000)/1000)
+}
+
+func (info *Info) estimatedLastFrameTime() float64 {
 	end := 0.0
 	if info.DurationSeconds != nil {
 		end = *info.DurationSeconds
@@ -249,7 +267,43 @@ func Inspect(ctx context.Context, ffprobePath, path string) (*Info, error) {
 	if fi, err := os.Stat(path); err == nil {
 		info.SizeBytes = fi.Size()
 	}
+	if info.Streams.Video > 0 && info.DurationSeconds != nil {
+		info.Video.LastFrameStart = lastFrameStart(ctx, ffprobePath, path, info)
+	}
 	return info, nil
+}
+
+// lastFrameTail is how much of the end of a file lastFrameStart reads.
+const lastFrameTail = 10.0
+
+// lastFrameStart measures the start of the last frame from the presentation
+// times of the video packets in the last seconds of the file, relative to
+// the container start time. It returns nil when ffprobe fails or finds no
+// packet, and the caller falls back to an estimate.
+func lastFrameStart(ctx context.Context, ffprobePath, path string, info *Info) *float64 {
+	from := math.Max(0, *info.DurationSeconds-lastFrameTail)
+	out, err := commandOutput(ctx, ffprobePath, "-v", "error",
+		"-select_streams", strconv.Itoa(info.Video.Index),
+		"-read_intervals", strconv.FormatFloat(from, 'f', 3, 64)+"%",
+		"-show_entries", "packet=pts_time", "-of", "csv=p=0", "--", path)
+	if err != nil {
+		return nil
+	}
+	var last *float64
+	for _, line := range strings.Fields(out) {
+		v, err := strconv.ParseFloat(strings.TrimSuffix(line, ","), 64)
+		if err != nil || math.IsNaN(v) || math.IsInf(v, 0) {
+			continue
+		}
+		if last == nil || v > *last {
+			last = &v
+		}
+	}
+	if last == nil {
+		return nil
+	}
+	v := math.Max(0, *last-info.StartSeconds)
+	return &v
 }
 
 type probeOutput struct {
@@ -262,6 +316,7 @@ type probeFormat struct {
 	FormatName     string            `json:"format_name"`
 	FormatLongName string            `json:"format_long_name"`
 	Duration       string            `json:"duration"`
+	StartTime      string            `json:"start_time"`
 	Size           string            `json:"size"`
 	BitRate        string            `json:"bit_rate"`
 }
@@ -328,6 +383,9 @@ func ParseProbeJSON(data []byte) (*Info, error) {
 	}
 	if size := parseInt(p.Format.Size); size != nil {
 		info.SizeBytes = *size
+	}
+	if st := parseDuration(p.Format.StartTime); st != nil {
+		info.StartSeconds = *st
 	}
 
 	var video *probeStream

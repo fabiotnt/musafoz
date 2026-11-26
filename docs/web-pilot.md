@@ -55,7 +55,9 @@ library files and results out of the repository.
 - Split the list between tasks with `CLOUD_RUN_TASK_INDEX` and
   `CLOUD_RUN_TASK_COUNT`, one list per task, and keep each task's JSONL
   report. A task that is retried runs the same list again with
-  `--skip-existing`.
+  `--skip-existing`. If using `--jobs` within a task, join report entries
+  to input entries by `line`. The measurements below are for one job
+  per task. Measure peak memory again before increasing concurrency.
 
 ## Two tasks and one UUID
 

@@ -103,6 +103,20 @@ func OutputsFor(input string) Outputs {
 	}
 }
 
+// FrameCount caps the requested frame count using the nominal spacing
+// over the video duration. A 4 second video with a 0.5 second spacing gets
+// up to 8 frames. Individual seeks are capped at the last frame time.
+func FrameCount(duration float64, limit int, spacing float64) int {
+	if spacing <= 0 {
+		return limit
+	}
+	count := math.Floor(duration/spacing + 1e-9)
+	if count >= float64(limit) {
+		return limit
+	}
+	return max(1, int(count))
+}
+
 func splitInput(input string) (dir, base string) {
 	name := filepath.Base(input)
 	return filepath.Dir(input), strings.TrimSuffix(name, filepath.Ext(name))
@@ -112,7 +126,10 @@ func splitInput(input string) (dir, base string) {
 type Options struct {
 	Input string
 	// Frames is the number of frames, from 1 to MaxFrames.
-	Frames           int
+	Frames int
+	// MinSpacing, when positive, reduces the frame count for short clips
+	// based on the nominal spacing in seconds. See FrameCount.
+	MinSpacing       float64
 	Overwrite        bool
 	FaststartInPlace bool
 	// Font is an explicit overlay font file. Empty means the embedded
@@ -242,6 +259,9 @@ func (r *run) do(ctx context.Context) (*Result, error) {
 	if o.Frames < 1 || o.Frames > MaxFrames {
 		return nil, r.fail(StepValidateOptions, fmt.Errorf("frames must be between 1 and %d, got %d", MaxFrames, o.Frames))
 	}
+	if o.MinSpacing < 0 || math.IsNaN(o.MinSpacing) || math.IsInf(o.MinSpacing, 0) {
+		return nil, r.fail(StepValidateOptions, fmt.Errorf("frame spacing must be zero or more, got %v", o.MinSpacing))
+	}
 	if c := o.CoverAt; c != nil && (*c < 0 || math.IsNaN(*c) || math.IsInf(*c, 0)) {
 		return nil, r.fail(StepValidateOptions, fmt.Errorf("cover time must be zero or more, got %v", *c))
 	}
@@ -305,6 +325,7 @@ func (r *run) do(ctx context.Context) (*Result, error) {
 	if err != nil {
 		return nil, r.fail(StepInspect, err)
 	}
+	o.Frames = FrameCount(duration, o.Frames, o.MinSpacing)
 	if o.FaststartInPlace {
 		if tags := unsupportedFaststartTags(info); len(tags) > 0 {
 			return nil, r.fail(StepFaststart, &UnsupportedTracksError{Tags: tags})

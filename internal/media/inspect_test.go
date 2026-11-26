@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -192,5 +193,63 @@ func skipWithoutShell(t *testing.T) {
 	t.Helper()
 	if runtime.GOOS == "windows" {
 		t.Skip("fake tools are shell scripts")
+	}
+}
+
+// fakeFFprobePackets is fakeFFprobe for a fixture that also answers the
+// packet query of the last frame measurement with packets, one presentation
+// time per line.
+func fakeFFprobePackets(t *testing.T, fixtureName, packets string) string {
+	skipWithoutShell(t)
+	t.Helper()
+	abs, err := filepath.Abs(filepath.Join("..", "..", "testdata", "ffprobe", fixtureName))
+	if err != nil {
+		t.Fatal(err)
+	}
+	script := "#!/bin/sh\ncase \"$*\" in *packet=pts_time*) printf '" + packets + "' ;; *) cat '" + abs + "' ;; esac\n"
+	path := filepath.Join(t.TempDir(), "ffprobe")
+	if err := os.WriteFile(path, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+// A copy that declares a stream longer than its frames, as an H.264 copy of
+// an iPhone Live Photo clip can: the last frame is the measured one, not the
+// declared duration minus a frame.
+func TestInspectMeasuresLastFrame(t *testing.T) {
+	video := filepath.Join("..", "..", "testdata", "video", "sample.mp4")
+	info, err := Inspect(context.Background(), fakeFFprobePackets(t, "sample.json", `0.000000\n1.266667\n1.200000\nN/A\n`), video)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := info.LastFrameTime(); got != 1.266 {
+		t.Errorf("LastFrameTime = %v, want 1.266 (measured, rounded down)", got)
+	}
+}
+
+func TestLastFrameTimeKeepsEarlierEstimate(t *testing.T) {
+	info, err := ParseProbeJSON(fixture(t, "sample.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	late := 5.0
+	info.Video.LastFrameStart = &late
+	if got := info.LastFrameTime(); got < 1.899 || got > 1.9 {
+		t.Errorf("LastFrameTime = %v, want the estimate 1.9", got)
+	}
+}
+
+func TestInspectMeasuresLastFrameWithFFprobe(t *testing.T) {
+	ffprobe, err := exec.LookPath("ffprobe")
+	if err != nil {
+		t.Skip("ffprobe not on PATH")
+	}
+	info, err := Inspect(context.Background(), ffprobe, filepath.Join("..", "..", "testdata", "video", "sample.mp4"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if m := info.Video.LastFrameStart; m == nil || *m < 1.899 || *m > 1.901 {
+		t.Errorf("LastFrameStart = %v, want 1.9", m)
 	}
 }

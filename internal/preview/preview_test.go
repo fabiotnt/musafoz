@@ -1074,3 +1074,45 @@ func TestInvalidFontFailsFirst(t *testing.T) {
 	assertNoOutputs(t, input)
 	assertClean(t, f.dir)
 }
+
+func TestFrameCount(t *testing.T) {
+	cases := []struct {
+		duration, spacing float64
+		limit, want       int
+	}{
+		{4, 0.5, 100, 8},
+		{1, 0.5, 100, 2},
+		{2.65, 0.5, 100, 5},
+		{0.3, 0.5, 100, 1},
+		{0, 0.5, 100, 1},
+		{50, 0.5, 100, 100},
+		{600, 0.5, 100, 100},
+		{4, 0.5, 6, 6},
+		{4, 0, 100, 100},
+		{4, 1e-300, 100, 100},
+		{1.5, 0.5, 100, 3},
+	}
+	for _, c := range cases {
+		if got := FrameCount(c.duration, c.limit, c.spacing); got != c.want {
+			t.Errorf("FrameCount(%v, %d, %v) = %d, want %d", c.duration, c.limit, c.spacing, got, c.want)
+		}
+	}
+}
+
+func TestRunMinSpacingLimitsFrames(t *testing.T) {
+	f := newFixture(t)
+	input := f.copyInput(t, "sample.mp4", "clip.mp4")
+	opts := f.options(input)
+	opts.Frames, opts.MinSpacing = 100, 0.5
+	res, err := Run(context.Background(), opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := FrameCount(res.DurationSeconds, 100, 0.5); res.Frames != want || want >= 100 {
+		t.Errorf("frames = %d for %.2f s, want %d", res.Frames, res.DurationSeconds, want)
+	}
+	opts.Input, opts.MinSpacing = f.copyInput(t, "sample.mp4", "clip2.mp4"), -1
+	if _, err := Run(context.Background(), opts); err == nil || stepOf(t, err) != StepValidateOptions {
+		t.Errorf("negative spacing: err = %v", err)
+	}
+}

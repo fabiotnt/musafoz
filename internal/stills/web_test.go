@@ -6,12 +6,14 @@ import (
 	"encoding/binary"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"image"
 	"image/color"
 	"os"
 	"path/filepath"
 	"regexp"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -332,4 +334,40 @@ func TestWebBatch(t *testing.T) {
 		t.Errorf("items %v, failed %v", got, failed)
 	}
 	_ = imaging.OutputJPEG
+}
+
+// TestWebBatchParallel runs the batch with several jobs: every line is
+// reported once, and a content listed twice is still converted once.
+func TestWebBatchParallel(t *testing.T) {
+	dir := t.TempDir()
+	var lines []string
+	for i := range 6 {
+		name := fmt.Sprintf("p%d.jpg", i)
+		write(t, filepath.Join(dir, name), p3JPEG(color.NRGBA{uint8(10 * i), 2, 3, 255}))
+		lines = append(lines, name)
+	}
+	write(t, filepath.Join(dir, "copy", "p0.jpg"), p3JPEG(color.NRGBA{0, 2, 3, 255}))
+	lines = append(lines, "copy/p0.jpg", "missing.jpg")
+	list := write(t, filepath.Join(dir, "list.txt"), []byte(strings.Join(lines, "\n")+"\n"))
+	r := newRunner(t, Output{Dir: filepath.Join(dir, "web")})
+	o := DefaultWebOptions()
+	o.Jobs = 4
+	status := map[string]int{}
+	var mu sync.Mutex
+	var failed []int
+	err := r.WebBatch(context.Background(), list, o, WebHooks{
+		OnItem: func(line int, source string, res *WebResult) {
+			mu.Lock()
+			status[res.Status]++
+			mu.Unlock()
+		},
+		OnError: func(e *LineError) { failed = append(failed, e.Line) },
+	})
+	var be *BatchError
+	if !errors.As(err, &be) || be.Failed != 1 || be.Total != 8 {
+		t.Errorf("err = %v", err)
+	}
+	if status[StatusOK] != 6 || status[StatusDuplicate] != 1 || len(failed) != 1 || failed[0] != 8 {
+		t.Errorf("status %v, failed %v", status, failed)
+	}
 }

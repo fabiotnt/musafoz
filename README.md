@@ -236,9 +236,22 @@ UUID.
   present. The defaults are up to 1080p in either orientation and a 5 Mbps
   video bitrate cap (`--video-size` and `--video-bitrate`). HDR video
   (HLG or PQ) is tone mapped to SDR using the FFmpeg `zscale` and
-  `tonemap` filters. Source container tags are removed. Use `--frames`
-  to set the preview frame count or `--no-preview` to skip all three
-  preview outputs.
+  `tonemap` filters. Source container tags are removed. The cover,
+  preview, and mosaic are made from the web MP4. For short clips, the
+  frame count is the duration divided by `--frame-spacing` (default 0.5
+  seconds), rounded down and limited to 1 through `--frames` (default
+  100). For example, a 4-second clip gets up to 8 frames. Set
+  `--frame-spacing 0` to use the full requested count. Frame seeks are
+  capped at the last usable video timestamp and may repeat it.
+  `--no-preview` skips all three preview outputs.
+- `web batch --jobs N` processes up to N items concurrently (1 by
+  default). Set `--threads N` to control FFmpeg decoder and encoder
+  threads for the web MP4 and the number of preview frame workers.
+  With `--threads 0`, parallel batches divide the available CPU count by
+  the number of jobs, round down, and use at least one thread per job.
+  With one job, the existing automatic settings apply. Parallel reports
+  may arrive out of list order. Use each record's `line` to match it to
+  the input.
 - `--metadata DIR` writes a private `<uuid>.json` record with source
   metadata, generation settings, and the name and SHA-256 of each output.
   It can contain EXIF with GPS, XMP, color information, or raw FFprobe
@@ -262,7 +275,9 @@ Use `--skip-existing` from the first run to reuse completed work and
 recover from interruptions. It requires `--metadata`. Repeat the
 command with the same output and metadata directories and settings.
 Write each attempt's JSONL to its own file if you need to keep the
-history.
+history. Existing video records made before frame spacing was introduced
+are treated as `--frame-spacing 0`. Use that value to reuse them, or use
+`--overwrite` to regenerate the outputs with the new default.
 
 The result depends on what is already on disk:
 
@@ -295,7 +310,9 @@ converted in this run, `exists` with `--skip-existing`, or `error`), and
 the result: `kind`, `uuid`, `sha256`, `bytes`, `format`, `files`, the
 source and output sizes, `duration_seconds` for videos, `date` and
 `date_source`, `color_converted_from`, `hdr_tone_mapped`, `screenshot` when
-the XMP marks a screenshot, `metadata`, and `timings`. Video dates come
+the XMP marks a screenshot, `metadata`, and `timings` in seconds.
+Timing fields include `hash`, `convert`, and `verify` when applicable.
+For videos, `encode` and `preview` break down the conversion time. Video dates come
 from the QuickTime creation date that phones write, with its UTC offset,
 or else from `creation_time` in UTC.
 

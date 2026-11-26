@@ -16,6 +16,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/fabiotnt/musafoz/internal/fslock"
@@ -54,6 +55,13 @@ type WebOptions struct {
 	// is recorded in the settings; set it to the frames Preview uses.
 	Preview       func(ctx context.Context, video string, overwrite bool) (cover, clip, mosaic string, err error)
 	PreviewFrames int
+	// Jobs is the number of contents WebBatch converts at once. Zero or one
+	// converts one at a time. It is not recorded: it does not shape the
+	// outputs.
+	Jobs int
+	// PreviewSpacing is recorded in the settings; set it to the minimum
+	// seconds between frames that Preview uses, or zero.
+	PreviewSpacing float64
 }
 
 // DefaultWebOptions are 2560 pixel images, 480 pixel thumbnails, and 1080p
@@ -71,18 +79,19 @@ const WebPipeline = 1
 // kind of content. Settings that do not apply to the kind are zero, so
 // changing the image size does not invalidate videos.
 type WebConfig struct {
-	Pipeline      int  `json:"pipeline"`
-	ImageMax      int  `json:"image_max,omitempty"`
-	ThumbShort    int  `json:"thumb_short,omitempty"`
-	ImageQuality  int  `json:"image_quality,omitempty"`
-	ThumbQuality  int  `json:"thumb_quality,omitempty"`
-	VideoMaxLong  int  `json:"video_max_long,omitempty"`
-	VideoMaxShort int  `json:"video_max_short,omitempty"`
-	VideoBitrate  int  `json:"video_bitrate,omitempty"`
-	VideoCRF      int  `json:"video_crf,omitempty"`
-	AudioBitrate  int  `json:"audio_bitrate,omitempty"`
-	Preview       bool `json:"preview,omitempty"`
-	PreviewFrames int  `json:"preview_frames,omitempty"`
+	Pipeline       int     `json:"pipeline"`
+	ImageMax       int     `json:"image_max,omitempty"`
+	ThumbShort     int     `json:"thumb_short,omitempty"`
+	ImageQuality   int     `json:"image_quality,omitempty"`
+	ThumbQuality   int     `json:"thumb_quality,omitempty"`
+	VideoMaxLong   int     `json:"video_max_long,omitempty"`
+	VideoMaxShort  int     `json:"video_max_short,omitempty"`
+	VideoBitrate   int     `json:"video_bitrate,omitempty"`
+	VideoCRF       int     `json:"video_crf,omitempty"`
+	AudioBitrate   int     `json:"audio_bitrate,omitempty"`
+	Preview        bool    `json:"preview,omitempty"`
+	PreviewFrames  int     `json:"preview_frames,omitempty"`
+	PreviewSpacing float64 `json:"preview_spacing,omitempty"`
 }
 
 // config returns the settings that apply to a kind of content.
@@ -95,7 +104,7 @@ func (o *WebOptions) config(kind string) WebConfig {
 	v := o.Video
 	c.VideoMaxLong, c.VideoMaxShort, c.VideoBitrate, c.VideoCRF, c.AudioBitrate = v.MaxLong, v.MaxShort, v.Bitrate, v.CRF, v.AudioBitrate
 	if o.Preview != nil {
-		c.Preview, c.PreviewFrames = true, o.PreviewFrames
+		c.Preview, c.PreviewFrames, c.PreviewSpacing = true, o.PreviewFrames, o.PreviewSpacing
 	}
 	return c
 }
@@ -203,6 +212,10 @@ type WebResult struct {
 type WebTimings struct {
 	Hash    float64 `json:"hash"`
 	Convert float64 `json:"convert,omitempty"`
+	// Encode and Preview split Convert for videos: the web video, then the
+	// cover, preview video, and mosaic made from it.
+	Encode  float64 `json:"encode,omitempty"`
+	Preview float64 `json:"preview,omitempty"`
 	Verify  float64 `json:"verify,omitempty"`
 }
 
@@ -344,6 +357,8 @@ func (r *Runner) Web(ctx context.Context, raw, owner string, o WebOptions) (*Web
 		return nil, err
 	}
 	timings := &WebTimings{Hash: since(t0)}
+	unlockSum := r.lockSum(sum)
+	defer unlockSum()
 	r.mu.Lock()
 	prev := r.web[sum]
 	r.mu.Unlock()
@@ -469,7 +484,7 @@ func (it *webItem) run(ctx context.Context, s *source, n int64, timings *WebTimi
 	}
 	defer os.RemoveAll(stage)
 	t := time.Now()
-	res := &WebResult{UUID: it.id, SHA256: it.sum, Bytes: n, Status: StatusOK}
+	res := &WebResult{UUID: it.id, SHA256: it.sum, Bytes: n, Status: StatusOK, Timings: timings}
 	rec := &webRecord{Format: webRecordFormat, UUID: it.id, SHA256: it.sum, Source: s.label}
 	staged, err := it.make(ctx, s, stage, res, rec)
 	if err != nil {
@@ -715,8 +730,12 @@ func (r *Runner) webVideo(ctx context.Context, s *source, info *media.Info, id s
 		r.logf("%s: tone mapping %s HDR video to SDR", s.label, info.Video.ColorTransfer)
 	}
 	video := filepath.Join(stage, id+".mp4")
+	t := time.Now()
 	if err := media.EncodeWeb(ctx, ffmpeg, s.path, video, info, o.Video, nil); err != nil {
 		return nil, fmt.Errorf("convert the video: %w", err)
+	}
+	if res.Timings != nil {
+		res.Timings.Encode = since(t)
 	}
 	res.Kind, res.Format = KindVideo, info.Format
 	res.SourceWidth, res.SourceHeight = info.Video.DisplayWidth, info.Video.DisplayHeight
@@ -732,9 +751,13 @@ func (r *Runner) webVideo(ctx context.Context, s *source, info *media.Info, id s
 	if o.Preview != nil {
 		// The preview writes beside the staged video, so its files are
 		// staged too and placed with the others.
+		t := time.Now()
 		cover, clip, mosaic, err := o.Preview(ctx, video, false)
 		if err != nil {
 			return nil, fmt.Errorf("preview of the web video: %w", err)
+		}
+		if res.Timings != nil {
+			res.Timings.Preview = since(t)
 		}
 		for role, p := range map[string]string{"cover": cover, "preview": clip, "mosaic": mosaic} {
 			if filepath.Dir(p) != stage {
@@ -796,29 +819,50 @@ func (r *Runner) WebBatch(ctx context.Context, listPath string, o WebOptions, h 
 		return fmt.Errorf("%s lists no sources", listPath)
 	}
 	dir := filepath.Dir(listPath)
-	failed := 0
+	var (
+		mu     sync.Mutex // guards failed and the hooks
+		failed int
+		wg     sync.WaitGroup
+		slots  = make(chan struct{}, max(1, o.Jobs))
+	)
 	for _, e := range entries {
+		select {
+		case slots <- struct{}{}:
+		case <-ctx.Done():
+		}
 		if ctx.Err() != nil {
-			return ctx.Err()
+			break
 		}
-		fail := func(err error) {
-			failed++
-			if h.OnError != nil {
-				h.OnError(&LineError{Line: e.Line, Source: label(e.Fields[0]), Err: err})
+		wg.Add(1)
+		go func() {
+			defer func() { <-slots; wg.Done() }()
+			fail := func(err error) {
+				mu.Lock()
+				defer mu.Unlock()
+				failed++
+				if h.OnError != nil {
+					h.OnError(&LineError{Line: e.Line, Source: label(e.Fields[0]), Err: err})
+				}
 			}
-		}
-		if len(e.Fields) > 1 {
-			fail(errors.New("the line has a TAB; web lists take one source per line"))
-			continue
-		}
-		res, err := r.Web(ctx, ResolveListSource(dir, e.Fields[0]), fmt.Sprintf("line %d", e.Line), o)
-		if err != nil {
-			fail(err)
-			continue
-		}
-		if h.OnItem != nil {
-			h.OnItem(e.Line, label(e.Fields[0]), res)
-		}
+			if len(e.Fields) > 1 {
+				fail(errors.New("the line has a TAB; web lists take one source per line"))
+				return
+			}
+			res, err := r.Web(ctx, ResolveListSource(dir, e.Fields[0]), fmt.Sprintf("line %d", e.Line), o)
+			if err != nil {
+				fail(err)
+				return
+			}
+			mu.Lock()
+			defer mu.Unlock()
+			if h.OnItem != nil {
+				h.OnItem(e.Line, label(e.Fields[0]), res)
+			}
+		}()
+	}
+	wg.Wait()
+	if ctx.Err() != nil {
+		return ctx.Err()
 	}
 	if failed > 0 {
 		return &BatchError{Failed: failed, Total: len(entries)}

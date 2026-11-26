@@ -17,6 +17,10 @@ type WebVideo struct {
 	// Bitrate caps the video bitrate in bits per second; quality is chosen
 	// by CRF below that cap.
 	Bitrate int
+	// Threads bounds the decoder and encoder threads of FFmpeg, so several
+	// videos can be converted at once without oversubscribing the CPU.
+	// Zero lets FFmpeg choose.
+	Threads int
 	// CRF is the x264 constant rate factor, 0 to 51.
 	CRF int
 	// AudioBitrate is the AAC bitrate in bits per second.
@@ -71,15 +75,20 @@ func WebFilter(v VideoStream, w, h int) string {
 func EncodeWeb(ctx context.Context, ffmpeg, in, out string, info *Info, o WebVideo, progress func(us int64)) error {
 	w, h := o.WebSize(info.Video.DisplayWidth, info.Video.DisplayHeight)
 	kbps := o.Bitrate / 1000
-	args := []string{"-i", ffmpegPath(in),
+	var threads []string
+	if o.Threads > 0 {
+		threads = []string{"-threads", strconv.Itoa(o.Threads)}
+	}
+	args := append(append([]string{}, threads...), "-i", ffmpegPath(in),
 		"-map", fmt.Sprintf("0:%d", info.Video.Index), "-map", "0:a:0?",
 		"-vf", WebFilter(info.Video, w, h),
-		"-c:v", "libx264", "-preset", "medium", "-profile:v", "high", "-pix_fmt", "yuv420p",
+		"-c:v", "libx264", "-preset", "medium", "-profile:v", "high", "-pix_fmt", "yuv420p")
+	args = append(append(args, threads...),
 		"-crf", strconv.Itoa(o.CRF), "-maxrate", fmt.Sprintf("%dk", kbps), "-bufsize", fmt.Sprintf("%dk", 2*kbps),
 		"-color_primaries", "bt709", "-color_trc", "bt709", "-colorspace", "bt709", "-color_range", "tv",
 		"-c:a", "aac", "-b:a", fmt.Sprintf("%dk", o.AudioBitrate/1000), "-ac", "2",
 		"-map_metadata", "-1", "-map_chapters", "-1", "-sn", "-dn",
-		"-movflags", "+faststart", "-f", "mp4", out}
+		"-movflags", "+faststart", "-f", "mp4", out)
 	var report func(string, string)
 	if progress != nil {
 		report = progressInt("out_time_us", progress)

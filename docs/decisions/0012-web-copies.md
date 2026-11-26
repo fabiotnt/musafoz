@@ -135,7 +135,8 @@ folder, as the site will keep them in a bucket with per-object access.
 - The record (format `musafoz-web-record/1`) stores the outputs by name,
   with SHA-256 and size, and the settings that made them (WebConfig): the
   pipeline version, image size and qualities for images; video size,
-  bitrate, CRF, audio bitrate, preview, and preview frames for videos.
+  bitrate, CRF, audio bitrate, preview, preview frames, and frame
+  spacing for videos.
   Settings of the other kind are left out, so a change of image size does
   not concern videos. WebPipeline is raised when musafoz changes its
   outputs for the same settings.
@@ -195,6 +196,36 @@ folder, as the site will keep them in a bucket with per-object access.
 - Linux pilot in Docker, with real phone files and a 4K HLG video: see
   docs/web-pilot.md for the measurements, the kill and resume, and what
   remains for the Cloud Run pilot.
+
+## Revision: parallel batches and short video previews
+
+- `web batch --jobs` defaults to 1 and can process up to 64 items at
+  once. After hashing, entries for the same content are serialized in
+  the same process, so only one successful conversion is reported. Other
+  entries for that content report `duplicate` with the same UUID.
+  Parallel JSONL records can arrive out of order and keep the input
+  `line` number.
+- `--threads` sets FFmpeg decoder and encoder thread counts for the web
+  MP4 and the number of preview frame workers. With multiple jobs and
+  no explicit thread setting, each job gets the available CPU count
+  divided by jobs, rounded down to a minimum of one. A single job keeps
+  automatic thread selection by default. These execution controls do
+  not participate in the reuse settings.
+- Web previews use `--frame-spacing 0.5` by default. The frame count is
+  the duration divided by the spacing, rounded down and limited to 1
+  through `--frames`. A spacing of zero uses the requested frame count.
+  Existing video preview records without a spacing field are treated as
+  zero. A spacing mismatch is reported by `--skip-existing`. Use
+  `--overwrite` to regenerate with a different spacing.
+- Video inspection checks packet presentation timestamps near the end of
+  the video to detect short clips whose declared duration extends beyond
+  their last picture. Frame extraction uses the earlier of the measured
+  timestamp and the duration-based estimate when both are available.
+  If a preview frame near the end fails to decode, the preview retries
+  at slightly earlier timestamps.
+- On converted videos, `timings.encode` measures MP4 generation and
+  `timings.preview` measures the cover, clip, and mosaic. Both are
+  included in `timings.convert`.
 
 ## Validation
 

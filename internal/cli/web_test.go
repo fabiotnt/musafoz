@@ -4,6 +4,8 @@ import (
 	"encoding/binary"
 	"encoding/json"
 	"image/color"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -33,6 +35,7 @@ func TestWebFlagErrors(t *testing.T) {
 		"--video-bitrate":                  {"web", src, "--output", "o", "--video-bitrate", "fast"},
 		"--video-size is LONGxSHORT":       {"web", src, "--output", "o", "--video-size", "1080x1920"},
 		"--frames must be 1 to 100":        {"web", src, "--output", "o", "--frames", "0"},
+		"--frame-spacing":                  {"web", src, "--output", "o", "--frame-spacing", "NaN"},
 		"--thumb-quality":                  {"web", "batch", "list.txt", "--output", "o", "--thumb-quality", "101"},
 		"[overwrite skip-existing]":        {"web", src, "--output", "o", "--metadata", "m", "--overwrite", "--skip-existing"},
 	}
@@ -120,4 +123,35 @@ func TestWebBatchJSONL(t *testing.T) {
 		t.Errorf("second run:\n%s", r.stdout)
 	}
 	_ = binary.BigEndian
+}
+
+func TestWebBatchParallelDownloads(t *testing.T) {
+	payload := phoneJPEG()
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Write(payload)
+	}))
+	defer server.Close()
+
+	dir := t.TempDir()
+	list := writeFile(t, filepath.Join(dir, "list.txt"), []byte(server.URL+"/a.jpg\n"+server.URL+"/b.jpg\nmissing.jpg\n"))
+	r := run(t, nil, "web", "batch", list, "--output", filepath.Join(dir, "web"), "--jobs", "3", "--jsonl")
+	if r.err == nil || r.err.Error() != "1 of 3 list lines failed" {
+		t.Fatalf("err = %v", r.err)
+	}
+	for _, status := range []string{"ok", "duplicate", "error"} {
+		if got := strings.Count(r.stdout, `"status":"`+status+`"`); got != 1 {
+			t.Errorf("%s appeared %d times in %s", status, got, r.stdout)
+		}
+	}
+}
+
+func TestBatchThreads(t *testing.T) {
+	cases := []struct{ jobs, threads, cpus, want int }{
+		{1, 0, 8, 0}, {5, 0, 6, 1}, {2, 0, 8, 4}, {3, 0, 8, 2}, {16, 0, 4, 1}, {4, 3, 8, 3},
+	}
+	for _, c := range cases {
+		if got := batchThreads(c.jobs, c.threads, c.cpus); got != c.want {
+			t.Errorf("batchThreads(%d, %d, %d) = %d, want %d", c.jobs, c.threads, c.cpus, got, c.want)
+		}
+	}
 }
