@@ -14,13 +14,15 @@ import (
 	"runtime"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/fabiotnt/musafoz/internal/fslock"
 	"github.com/fabiotnt/musafoz/internal/media"
 )
 
-// Frame count limits. The mosaic grid is fixed at 10 by 10.
+// Frame count limits. The mosaic grid follows the frame count, up to 10 by
+// 10; see media.MosaicGrid.
 const (
 	DefaultFrames = 100
 	MaxFrames     = 100
@@ -101,6 +103,20 @@ func OutputsFor(input string) Outputs {
 	}
 }
 
+// FrameCount caps the requested frame count using the nominal spacing
+// over the video duration. A 4 second video with a 0.5 second spacing gets
+// up to 8 frames. Individual seeks are capped at the last frame time.
+func FrameCount(duration float64, limit int, spacing float64) int {
+	if spacing <= 0 {
+		return limit
+	}
+	count := math.Floor(duration/spacing + 1e-9)
+	if count >= float64(limit) {
+		return limit
+	}
+	return max(1, int(count))
+}
+
 func splitInput(input string) (dir, base string) {
 	name := filepath.Base(input)
 	return filepath.Dir(input), strings.TrimSuffix(name, filepath.Ext(name))
@@ -110,10 +126,14 @@ func splitInput(input string) (dir, base string) {
 type Options struct {
 	Input string
 	// Frames is the number of frames, from 1 to MaxFrames.
-	Frames           int
+	Frames int
+	// MinSpacing, when positive, reduces the frame count for short clips
+	// based on the nominal spacing in seconds. See FrameCount.
+	MinSpacing       float64
 	Overwrite        bool
 	FaststartInPlace bool
-	// Font is an explicit overlay font. Empty means media.DefaultFonts.
+	// Font is an explicit overlay font file. Empty means the embedded
+	// DejaVu Sans Mono.
 	Font string
 	// Accel selects hardware acceleration. Empty means media.AccelAuto.
 	Accel media.Accel
@@ -130,7 +150,14 @@ type Options struct {
 	// may be nil.
 	Logf  func(format string, args ...any)
 	Warnf func(format string, args ...any)
+	// Progress shows progress for steps that run without log output. It
+	// may be nil.
+	Progress Progress
 
+	// CoverAt is the cover timestamp in seconds. It must be between zero
+	// and the start of the last video frame. Nil picks a random timestamp
+	// with media.CoverTime.
+	CoverAt *float64
 	// Random returns a number in [0, 1) for the cover choice. Nil uses
 	// math/rand/v2.
 	Random func() float64
@@ -144,8 +171,10 @@ type Result struct {
 	Outputs         Outputs `json:"outputs"`
 	DurationSeconds float64 `json:"duration_seconds"`
 	Frames          int     `json:"frames"`
-	CoverAtSeconds  float64 `json:"cover_at_seconds"`
-	Faststart       string  `json:"faststart"`
+	// CoverAtSeconds is the timestamp the cover was taken at, given or
+	// picked at random.
+	CoverAtSeconds float64 `json:"cover_at_seconds"`
+	Faststart      string  `json:"faststart"`
 	// FrameDecoder and PreviewEncoder name the backend that did the work,
 	// "cpu" or "videotoolbox", after any fallback.
 	FrameDecoder   string `json:"frame_decoder"`
@@ -159,11 +188,48 @@ func Run(ctx context.Context, opts Options) (*Result, error) {
 	return r.do(ctx)
 }
 
+// Progress shows the progress of one step at a time.
+type Progress interface {
+	// Start begins a step. A positive total counts units of work, such as
+	// frames; zero only shows that the step is running.
+	Start(label string, total int64, unit string)
+	// Set reports the work done so far. It may be called from several
+	// goroutines.
+	Set(done int64)
+	// Done ends the step.
+	Done()
+}
+
 type run struct {
-	opts    Options
-	input   string
-	staging string
-	keep    bool
+	opts     Options
+	input    string
+	staging  string
+	keep     bool
+	progress bool
+}
+
+// startProgress begins a progress display; endProgress, also called by
+// fail, ends it.
+func (r *run) startProgress(label string, total int64, unit string) {
+	if r.opts.Progress == nil {
+		return
+	}
+	r.endProgress()
+	r.opts.Progress.Start(label, total, unit)
+	r.progress = true
+}
+
+func (r *run) setProgress(done int64) {
+	if r.opts.Progress != nil {
+		r.opts.Progress.Set(done)
+	}
+}
+
+func (r *run) endProgress() {
+	if r.progress {
+		r.opts.Progress.Done()
+		r.progress = false
+	}
 }
 
 func (r *run) logf(format string, args ...any) {
@@ -179,6 +245,7 @@ func (r *run) warnf(format string, args ...any) {
 }
 
 func (r *run) fail(step string, err error) error {
+	r.endProgress()
 	se := &StepError{Path: r.opts.Input, Step: step, Err: err}
 	if r.keep {
 		se.Kept = r.staging
@@ -191,6 +258,12 @@ func (r *run) do(ctx context.Context) (*Result, error) {
 	o := r.opts
 	if o.Frames < 1 || o.Frames > MaxFrames {
 		return nil, r.fail(StepValidateOptions, fmt.Errorf("frames must be between 1 and %d, got %d", MaxFrames, o.Frames))
+	}
+	if o.MinSpacing < 0 || math.IsNaN(o.MinSpacing) || math.IsInf(o.MinSpacing, 0) {
+		return nil, r.fail(StepValidateOptions, fmt.Errorf("frame spacing must be zero or more, got %v", o.MinSpacing))
+	}
+	if c := o.CoverAt; c != nil && (*c < 0 || math.IsNaN(*c) || math.IsInf(*c, 0)) {
+		return nil, r.fail(StepValidateOptions, fmt.Errorf("cover time must be zero or more, got %v", *c))
 	}
 	abs, err := filepath.Abs(o.Input)
 	if err != nil {
@@ -205,12 +278,17 @@ func (r *run) do(ctx context.Context) (*Result, error) {
 			return nil, r.fail(StepValidateOptions, err)
 		}
 	}
+	// The font is local, so a bad --font fails before FFprobe and FFmpeg are
+	// resolved or downloaded.
+	font, err := media.FindFont(o.Font)
+	if err != nil {
+		return nil, r.fail(StepFindFont, err)
+	}
 
 	// One lock per output set, held until publishing and any restore end.
 	dir, base := splitInput(abs)
 	outputs := OutputsFor(abs)
-	lockPath := filepath.Join(dir, "."+base+".musafoz.lock")
-	unlock, err := fslock.Lock(ctx, lockPath, func() {
+	unlock, err := fslock.Lock(ctx, lockPath(dir, base), func() {
 		r.logf("waiting for another musafoz run that writes %s outputs", base)
 	})
 	if err != nil {
@@ -247,12 +325,18 @@ func (r *run) do(ctx context.Context) (*Result, error) {
 	if err != nil {
 		return nil, r.fail(StepInspect, err)
 	}
+	o.Frames = FrameCount(duration, o.Frames, o.MinSpacing)
 	if o.FaststartInPlace {
 		if tags := unsupportedFaststartTags(info); len(tags) > 0 {
 			return nil, r.fail(StepFaststart, &UnsupportedTracksError{Tags: tags})
 		}
 	}
 	last := info.LastFrameTime()
+	if c := o.CoverAt; c != nil {
+		if err := media.CheckFrameTime(*c, last, duration); err != nil {
+			return nil, r.fail(StepValidateOptions, fmt.Errorf("cover %w", err))
+		}
+	}
 	origStat, err := os.Stat(abs)
 	if err != nil {
 		return nil, r.fail(StepInspect, err)
@@ -264,10 +348,6 @@ func (r *run) do(ctx context.Context) (*Result, error) {
 	}
 	if err := media.CheckFFmpegFeatures(ctx, ffmpeg); err != nil {
 		return nil, r.fail(StepResolveFFmpeg, err)
-	}
-	font, err := media.FindFont(o.Font)
-	if err != nil {
-		return nil, r.fail(StepFindFont, err)
 	}
 
 	r.staging, err = os.MkdirTemp(dir, "."+base+".musafoz-")
@@ -284,8 +364,9 @@ func (r *run) do(ctx context.Context) (*Result, error) {
 		return nil, r.fail(StepPrepare, err)
 	}
 	defer os.RemoveAll(work)
-	fontLink := filepath.Join(work, "font"+strings.ToLower(filepath.Ext(font)))
-	if err := os.Symlink(font, fontLink); err != nil {
+	r.logf("overlay font: %s", font)
+	fontCopy, err := font.WriteCopy(work)
+	if err != nil {
 		return nil, r.fail(StepPrepare, err)
 	}
 	header := filepath.Join(work, "header.txt")
@@ -329,14 +410,17 @@ func (r *run) do(ctx context.Context) (*Result, error) {
 		platform = runtime.GOOS
 	}
 
+	r.startProgress("choosing the frame decoder", 0, "")
 	dec := media.ChooseDecode(ctx, ffmpeg, source, info, mode, platform)
+	r.endProgress()
 	if ctx.Err() != nil {
 		return nil, r.fail(StepExtractFrames, ctx.Err())
 	}
 	r.logf("frame decoding: %s (%s)", media.BackendLabel(dec.Backend), dec.Reason)
 	frameOpts := media.FrameOptions{
-		FFmpeg: ffmpeg, Input: source, WorkDir: work, FontFile: fontLink,
+		FFmpeg: ffmpeg, Input: source, WorkDir: work, FontFile: fontCopy,
 		Times:       media.FrameTimes(duration, o.Frames, last),
+		Last:        last,
 		Overlay:     media.OverlayFor(info.Video.DisplayWidth, info.Video.DisplayAspect()),
 		Concurrency: o.Concurrency,
 	}
@@ -344,6 +428,10 @@ func (r *run) do(ctx context.Context) (*Result, error) {
 		frameOpts.Decode = d
 		r.logf("extracting %d frames on %s (%d parallel ffmpeg processes)",
 			o.Frames, media.BackendLabel(d.Backend), min(d.Workers(o.Concurrency), o.Frames))
+		var done atomic.Int64
+		frameOpts.OnFrame = func() { r.setProgress(done.Add(1)) }
+		r.startProgress("extracting frames", int64(o.Frames), "frames")
+		defer r.endProgress()
 		return media.ExtractFrames(ctx, frameOpts)
 	}
 	stepStart := time.Now()
@@ -359,40 +447,56 @@ func (r *run) do(ctx context.Context) (*Result, error) {
 	res.FrameDecoder = dec.Backend
 	r.logf("extracted %d frames on %s in %.1f s", o.Frames, media.BackendLabel(dec.Backend), time.Since(stepStart).Seconds())
 
-	random := o.Random
-	if random == nil {
-		random = rand.Float64
+	if o.CoverAt != nil {
+		res.CoverAtSeconds = *o.CoverAt
+		r.logf("generating cover at %s (--cover-at) on CPU", media.Timestamp(res.CoverAtSeconds))
+	} else {
+		random := o.Random
+		if random == nil {
+			random = rand.Float64
+		}
+		res.CoverAtSeconds = media.CoverTime(duration, last, random)
+		r.logf("generating cover at %s (random) on CPU", media.Timestamp(res.CoverAtSeconds))
 	}
-	res.CoverAtSeconds = media.CoverTime(duration, last, random)
-	r.logf("generating cover at %s on CPU", media.Clock(res.CoverAtSeconds))
+	r.startProgress("generating cover", 0, "")
 	if err := media.ExtractCover(ctx, ffmpeg, source, res.CoverAtSeconds, staged.Cover); err != nil {
 		return nil, r.fail(StepCover, err)
 	}
+	r.startProgress("choosing the preview encoder", 0, "")
 	enc := media.ChooseEncode(ctx, ffmpeg, mode, platform,
 		info.Video.DisplayWidth, info.Video.DisplayHeight)
+	r.endProgress()
 	if ctx.Err() != nil {
 		return nil, r.fail(StepPreviewVideo, ctx.Err())
 	}
 	r.logf("preview encoding: %s with %s (%s)", media.BackendLabel(enc.Backend), enc.Encoder(), enc.Reason)
 	stepStart = time.Now()
-	err = media.EncodePreview(ctx, ffmpeg, work, staged.Video, enc)
+	encode := func(e media.EncodePath) error {
+		r.startProgress("encoding preview video", int64(o.Frames), "frames")
+		defer r.endProgress()
+		return media.EncodePreview(ctx, ffmpeg, work, staged.Video, e, r.setProgress)
+	}
+	err = encode(enc)
 	if err != nil && enc.Backend != media.BackendCPU && ctx.Err() == nil {
 		r.logf("preview encoding with %s failed (%v); retrying once with libx264", enc.Encoder(), err)
 		enc = media.CPUEncode("fallback after a hardware failure")
-		err = media.EncodePreview(ctx, ffmpeg, work, staged.Video, enc)
+		err = encode(enc)
 	}
 	if err != nil {
 		return nil, r.fail(StepPreviewVideo, err)
 	}
 	res.PreviewEncoder = enc.Backend
 	r.logf("encoded preview video with %s in %.1f s", enc.Encoder(), time.Since(stepStart).Seconds())
-	r.logf("building mosaic")
+	layout := media.MosaicLayoutFor(info.Video.DisplayAspect(), o.Frames)
+	r.logf("building mosaic: %dx%d grid of %dx%d cells", layout.Cols, layout.Rows, layout.CellW, layout.CellH)
+	r.startProgress("building mosaic", 0, "")
 	if err := media.BuildMosaic(ctx, media.MosaicOptions{
-		FFmpeg: ffmpeg, WorkDir: work, FontFile: fontLink, HeaderFile: header, Out: staged.Mosaic,
-		Aspect: info.Video.DisplayAspect(),
+		FFmpeg: ffmpeg, WorkDir: work, FontFile: fontCopy, HeaderFile: header, Out: staged.Mosaic,
+		Aspect: info.Video.DisplayAspect(), Frames: o.Frames,
 	}); err != nil {
 		return nil, r.fail(StepMosaic, err)
 	}
+	r.endProgress()
 
 	// Publish the three outputs, then replace the original if requested.
 	// Any failure restores the earlier set.
@@ -454,7 +558,14 @@ func (e *UnsupportedTracksError) Error() string {
 // timestamps; stream copy keeps packets unchanged and the original video
 // timescale is passed to the muxer.
 func (r *run) remux(ctx context.Context, ffprobe, ffmpeg string, orig *media.Info, dst string) error {
-	if err := media.Remux(ctx, ffmpeg, r.input, dst, orig.Video.Timescale()); err != nil {
+	var total int64
+	if orig.DurationSeconds != nil {
+		total = int64(math.Round(*orig.DurationSeconds * 1000))
+	}
+	r.startProgress("remuxing", total, "ms")
+	err := media.Remux(ctx, ffmpeg, r.input, dst, orig.Video.Timescale(), func(us int64) { r.setProgress(us / 1000) })
+	r.endProgress()
+	if err != nil {
 		return err
 	}
 	info, err := media.Inspect(ctx, ffprobe, dst)

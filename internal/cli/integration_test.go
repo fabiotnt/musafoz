@@ -15,14 +15,17 @@
 package cli
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
+	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"math"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -31,7 +34,9 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/fabiotnt/musafoz/internal/imaging"
 	"github.com/fabiotnt/musafoz/internal/media"
+	"github.com/fabiotnt/musafoz/internal/testimages"
 	"github.com/fabiotnt/musafoz/internal/tools"
 )
 
@@ -113,7 +118,9 @@ func TestIntegrationManagedFFprobe(t *testing.T) {
 		if r.err != nil {
 			t.Fatal(r.err)
 		}
-		if r.stderr != "" {
+		// stderr only reports the cached managed build that was chosen.
+		if !strings.HasPrefix(r.stderr, "using ffprobe ") || !strings.Contains(r.stderr, "(managed ") ||
+			strings.Count(r.stderr, "\n") != 1 || strings.Contains(r.stderr, "download") {
 			t.Errorf("unexpected stderr on a cached run:\n%s", r.stderr)
 		}
 	})
@@ -131,7 +138,6 @@ func TestIntegrationManagedFFprobe(t *testing.T) {
 			"corrupt.mp4":    "ffprobe could not read the file",
 			"audio_only.m4a": "no video stream found",
 			"cover_art.mp3":  "no video stream found",
-			"still.png":      "no video stream found",
 		}
 		for name, want := range fails {
 			r := runReal(t, cache, "inspect", testdata("video", name))
@@ -139,7 +145,21 @@ func TestIntegrationManagedFFprobe(t *testing.T) {
 				t.Errorf("%s: err = %v, want %q", name, r.err, want)
 			}
 		}
-		r := runReal(t, cache, "inspect", testdata("video", "raw.h264"))
+		// A PNG is inspected as an image now, and preview still rejects it.
+		r := runReal(t, cache, "inspect", testdata("video", "still.png"))
+		if r.err != nil || !strings.Contains(r.stdout, "Format:      PNG image") {
+			t.Errorf("still.png: err = %v\nstdout:\n%s", r.err, r.stdout)
+		}
+		r = runReal(t, cache, "preview", "--frames", "1", filepath.Join(t.TempDir(), "x.png"))
+		if r.err == nil {
+			t.Error("preview of a missing file succeeded")
+		}
+		png := copyVideo(t, t.TempDir(), "still.png", "still.png")
+		r = runReal(t, cache, "preview", png)
+		if r.err == nil || !strings.Contains(r.err.Error(), "no video stream found") {
+			t.Errorf("preview still.png: err = %v", r.err)
+		}
+		r = runReal(t, cache, "inspect", testdata("video", "raw.h264"))
 		if r.err != nil || !strings.Contains(r.stdout, "Duration:   unknown") || !strings.Contains(r.stderr, "warning:") {
 			t.Errorf("raw.h264: err = %v\nstdout:\n%s\nstderr:\n%s", r.err, r.stdout, r.stderr)
 		}
@@ -341,7 +361,8 @@ func TestIntegrationPreview(t *testing.T) {
 		if got := streamHash(t, ffmpeg, in); got != hashBefore {
 			t.Errorf("streams changed:\nbefore %s\nafter  %s", hashBefore, got)
 		}
-		if fi, _ := os.Stat(in); fi.Mode().Perm() != 0o640 {
+		// Windows keeps only a read-only flag, not Unix permission bits.
+		if fi, _ := os.Stat(in); runtime.GOOS != "windows" && fi.Mode().Perm() != 0o640 {
 			t.Errorf("mode = %v, want 0640", fi.Mode().Perm())
 		}
 	})
@@ -430,8 +451,11 @@ func TestIntegrationPreviewAspect(t *testing.T) {
 		{"4K_9x16_phone", 2160, 3840, "1/1", 0, 9, 16, 2160, 3840, "top"},
 	}
 	// darkArea holds, per case, the dark pixels of the timestamp box in the
-	// first mosaic cell; it must not depend on resolution or aspect ratio.
+	// first mosaic frame; it must not depend on resolution or aspect ratio.
 	darkArea := map[string]int{}
+	// upscale holds, per case, how much the frame is enlarged in the mosaic;
+	// values below 1 mean it is reduced.
+	upscale := map[string]float64{}
 	dir := t.TempDir()
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -538,11 +562,13 @@ func TestIntegrationPreviewAspect(t *testing.T) {
 						t.Errorf("mosaic %dx%d (grid aspect %.4f), want %dx%d (aspect %.4f)", mosaic.Width, mosaic.Height, gridAspect, wantW, wantH, aspect)
 					}
 
-					cw, ch := media.MosaicCell(aspect)
+					// Ten frames give a 4 by 3 grid whose cells are wider or taller
+					// than the frame, so this also checks the centering in the cell.
+					tx, ty, tw, th := firstThumb(aspect, 10)
 					sides := map[string]string{
 						"cover":       whiteSide(t, ffmpeg, base+"_cover.jpg", 0, 0, cover.Width, cover.Height),
 						"preview":     whiteSide(t, ffmpeg, base+"_preview.mp4", 0, 0, video.Width, video.Height),
-						"mosaic cell": whiteSide(t, ffmpeg, base+"_preview.jpg", 0, 40, cw, ch),
+						"mosaic cell": whiteSide(t, ffmpeg, base+"_preview.jpg", tx, ty, tw, th),
 					}
 					for what, side := range sides {
 						if side != c.side {
@@ -551,7 +577,10 @@ func TestIntegrationPreviewAspect(t *testing.T) {
 					}
 					// The measured region is all white only when the white half is on top.
 					if c.side == "top" {
-						darkArea[c.name+"/"+mode] = overlayDarkArea(t, ffmpeg, base+"_preview.jpg", 0, 40)
+						cw, _ := media.MosaicCell(aspect)
+						scale := float64(tw) / float64(cw)
+						darkArea[c.name+"/"+mode] = overlayDarkArea(t, ffmpeg, base+"_preview.jpg", tx, ty, scale)
+						upscale[c.name+"/"+mode] = float64(tw) / float64(c.dispW)
 					}
 					t.Logf("%s, decoder %s, encoder %s: source %dx%d SAR %s rotation %d (clockwise %d) -> display %dx%d (%d:%d); cover %dx%d; preview %dx%d SAR %s DAR %s (%.4f, want %.4f) rotation %d; mosaic %dx%d, grid %dx%d; white side %s",
 						mode, res.FrameDecoder, res.PreviewEncoder, c.w, c.h, strings.Replace(c.sar, "/", ":", 1), c.rotation, srcInfo.Video.Rotation, c.dispW, c.dispH, c.aspectW, c.aspectH,
@@ -567,10 +596,547 @@ func TestIntegrationPreviewAspect(t *testing.T) {
 	}
 	for name, area := range darkArea {
 		t.Logf("overlay dark area in the first mosaic cell: %s %d px (16x9/cpu: %d px)", name, area, ref)
-		if math.Abs(float64(area)/float64(ref)-1) > 0.2 {
-			t.Errorf("%s: overlay dark area %d px differs from 16x9/cpu (%d px) by more than 20%%", name, area, ref)
+		// The overlay is drawn in whole frame pixels. A frame narrower than
+		// its cell is enlarged into the mosaic, so rounding, mostly of the
+		// box border, is enlarged too; the measured area then depends more
+		// on the font's rendering at small sizes.
+		// With 10 frames the 320x180 case is enlarged 3 times: its 11-pixel
+		// font and 1-pixel box border (1.33 would be exact) are enlarged with
+		// it, and it measures about 34 percent below the reference, against
+		// 23 percent at the 1.2 times of the 10 by 10 grid.
+		limit := 0.2
+		switch {
+		case upscale[name] > 2:
+			limit = 0.4
+		case upscale[name] > 1:
+			limit = 0.3
+		}
+		if math.Abs(float64(area)/float64(ref)-1) > limit {
+			t.Errorf("%s: overlay dark area %d px differs from 16x9/cpu (%d px) by more than %.0f%%", name, area, ref, limit*100)
 		}
 	}
+}
+
+// TestIntegrationMosaicGrid checks the grid for 1, 25, 98, and 100 frames
+// on a landscape and a portrait video: the mosaic keeps its size, empty
+// cells are black, the MP4 keeps the requested frame count, and its
+// timestamps keep the same size, while the mosaic timestamps grow with the
+// cells.
+func TestIntegrationMosaicGrid(t *testing.T) {
+	ffmpeg, ffprobe := managedTools(t)
+	cache := testCache(t)
+	dir := t.TempDir()
+	for _, c := range []struct {
+		name   string
+		w, h   int
+		aspect float64
+	}{{"landscape", 1280, 720, 16.0 / 9}, {"portrait", 720, 1280, 9.0 / 16}} {
+		t.Run(c.name, func(t *testing.T) {
+			// A bright moving pattern, so filled cells are never black.
+			src := filepath.Join(dir, c.name+".mp4")
+			gen := exec.Command(ffmpeg, "-hide_banner", "-loglevel", "error", "-y",
+				"-f", "lavfi", "-i", fmt.Sprintf("testsrc2=size=%dx%d:rate=25:duration=12", c.w, c.h),
+				"-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p", src)
+			if out, err := gen.CombinedOutput(); err != nil {
+				t.Fatalf("generate: %v\n%s", err, out)
+			}
+			wantW, wantH := media.MosaicSize(c.aspect)
+			cw, _ := media.MosaicCell(c.aspect)
+			mosaicArea := map[int]float64{}
+			videoArea := map[int]int{}
+			for _, n := range []int{1, 25, 98, 100} {
+				in := filepath.Join(dir, fmt.Sprintf("%s_%d.mp4", c.name, n))
+				data, err := os.ReadFile(src)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(in, data, 0o644); err != nil {
+					t.Fatal(err)
+				}
+				r := runReal(t, cache, "preview", "--accel", "cpu", "--frames", strconv.Itoa(n), in)
+				if r.err != nil {
+					t.Fatalf("%d frames: %v\nstderr:\n%s", n, r.err, r.stderr)
+				}
+				base := strings.TrimSuffix(in, ".mp4")
+				l := media.MosaicLayoutFor(c.aspect, n)
+				if !strings.Contains(r.stderr, fmt.Sprintf("building mosaic: %dx%d grid", l.Cols, l.Rows)) {
+					t.Errorf("%d frames: stderr does not report the %dx%d grid:\n%s", n, l.Cols, l.Rows, r.stderr)
+				}
+				mosaic := probeFirstStream(t, ffprobe, base+"_preview.jpg")
+				if mosaic.Width != wantW || mosaic.Height != wantH {
+					t.Errorf("%d frames: mosaic %dx%d, want %dx%d", n, mosaic.Width, mosaic.Height, wantW, wantH)
+				}
+				video := probeFirstStream(t, ffprobe, base+"_preview.mp4")
+				if video.NbFrames != strconv.Itoa(n) || video.Width != c.w || video.Height != c.h {
+					t.Errorf("%d frames: preview has %s frames at %dx%d, want %d at %dx%d", n, video.NbFrames, video.Width, video.Height, n, c.w, c.h)
+				}
+				// Every frame is in its cell, and the cells after the last frame
+				// are black.
+				// Check the first and last filled cells and every empty one.
+				for i := range l.Cols * l.Rows {
+					if i >= 2 && i < n-2 {
+						continue
+					}
+					col, row := i%l.Cols, i/l.Cols
+					x := (l.GridW-l.Cols*l.CellW)/2 + col*l.CellW + (l.CellW-l.ThumbW)/2
+					y := media.MosaicHeader + (l.GridH-l.Rows*l.CellH)/2 + row*l.CellH + (l.CellH-l.ThumbH)/2
+					// Measure the lower right part, away from the timestamp.
+					luma := meanLuma(t, ffmpeg, base+"_preview.jpg", x+l.ThumbW/2, y+l.ThumbH/2, l.ThumbW/3, l.ThumbH/3)
+					if i < n && luma < 40 || i >= n && luma > 4 {
+						t.Errorf("%d frames: cell %d (column %d, row %d) has mean luma %.1f", n, i+1, col+1, row+1, luma)
+					}
+				}
+				x, y, tw, _ := firstThumb(c.aspect, n)
+				scale := float64(tw) / float64(cw)
+				mosaicArea[n] = float64(overlayDarkArea(t, ffmpeg, base+"_preview.jpg", x, y, scale)) / (scale * scale)
+				ov := media.OverlayFor(c.w, c.aspect)
+				videoArea[n] = overlayDarkArea(t, ffmpeg, base+"_preview.mp4", 0, 0, float64(ov.FontSize)/12.8)
+				t.Logf("%d frames: grid %dx%d, cells %dx%d, frames %dx%d in the mosaic; mosaic font about %.1f px; MP4 overlay dark area %d px",
+					n, l.Cols, l.Rows, l.CellW, l.CellH, l.ThumbW, l.ThumbH, 12.8*scale, videoArea[n])
+			}
+			// The MP4 timestamp does not depend on the frame count.
+			for n, a := range videoArea {
+				if math.Abs(float64(a)/float64(videoArea[100])-1) > 0.02 {
+					t.Errorf("%d frames: MP4 overlay dark area %d px, %d px with 100 frames", n, a, videoArea[100])
+				}
+			}
+			// In the mosaic the timestamp scales with the frame, so its area
+			// divided by the squared scale stays about the same.
+			for n, a := range mosaicArea {
+				if math.Abs(a/mosaicArea[100]-1) > 0.25 {
+					t.Errorf("%d frames: normalized mosaic overlay area %.0f, %.0f with 100 frames", n, a, mosaicArea[100])
+				}
+			}
+		})
+	}
+}
+
+// TestIntegrationCoverAt checks --cover-at on a video whose brightness
+// rises with time, so the cover shows which frame was taken.
+func TestIntegrationCoverAt(t *testing.T) {
+	ffmpeg, ffprobe := managedTools(t)
+	cache := testCache(t)
+	dir := t.TempDir()
+	src := filepath.Join(dir, "ramp.mp4")
+	gen := exec.Command(ffmpeg, "-hide_banner", "-loglevel", "error", "-y",
+		"-f", "lavfi", "-i", "nullsrc=size=320x180:rate=10:duration=4,geq=lum='min(235,16+T*50)':cb=128:cr=128",
+		"-c:v", "libx264", "-preset", "ultrafast", "-qp", "0", "-pix_fmt", "yuv420p", src)
+	if out, err := gen.CombinedOutput(); err != nil {
+		t.Fatalf("generate: %v\n%s", err, out)
+	}
+	info, err := media.Inspect(t.Context(), ffprobe, src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	last := info.LastFrameTime()
+	for i, c := range []struct {
+		arg  string
+		want float64
+	}{{"00:00:00", 0}, {"00:00:01.250", 1.25}, {media.Timestamp(math.Floor(last*1000) / 1000), math.Floor(last*1000) / 1000}} {
+		in := filepath.Join(dir, fmt.Sprintf("ramp_%d.mp4", i))
+		data, _ := os.ReadFile(src)
+		if err := os.WriteFile(in, data, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		r := runReal(t, cache, "preview", "--frames", "4", "--json", "--cover-at", c.arg, in)
+		if r.err != nil {
+			t.Fatalf("--cover-at %s: %v\nstderr:\n%s", c.arg, r.err, r.stderr)
+		}
+		var res struct {
+			CoverAt float64 `json:"cover_at_seconds"`
+		}
+		if err := json.Unmarshal([]byte(r.stdout), &res); err != nil || res.CoverAt != c.want {
+			t.Errorf("--cover-at %s: cover_at_seconds in %s, want %v", c.arg, r.stdout, c.want)
+		}
+		// The frame shown at time T has a limited-range luma of 16 + 50 T.
+		// The JPEG cover is full range, so that becomes 50 T * 255 / 219,
+		// checked within about one frame (0.1 s, 5.8 levels) plus JPEG error.
+		cover := strings.TrimSuffix(in, ".mp4") + "_cover.jpg"
+		got := meanLuma(t, ffmpeg, cover, 0, 0, 320, 180)
+		want := 50 * c.want * 255 / 219
+		if math.Abs(got-want) > 8 {
+			t.Errorf("--cover-at %s: cover luma %.1f, want about %.1f", c.arg, got, want)
+		}
+		t.Logf("--cover-at %s: cover_at_seconds %v, cover luma %.1f (expected %.1f)", c.arg, res.CoverAt, got, want)
+	}
+	for _, arg := range []string{"00:00:04", "00:00:03.999", "01:00:00"} {
+		in := filepath.Join(dir, "ramp_out.mp4")
+		data, _ := os.ReadFile(src)
+		if err := os.WriteFile(in, data, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		r := runReal(t, cache, "preview", "--cover-at", arg, in)
+		if r.err == nil || !strings.Contains(r.err.Error(), "is outside the video") {
+			t.Errorf("--cover-at %s: err = %v", arg, r.err)
+		}
+		if _, err := os.Stat(strings.TrimSuffix(in, ".mp4") + "_cover.jpg"); err == nil {
+			t.Errorf("--cover-at %s: a cover was written", arg)
+		}
+	}
+}
+
+// TestIntegrationStills runs image, image batch, and cover with the real
+// tools on a video whose brightness rises with time, so each image shows
+// which frame was taken.
+func TestIntegrationStills(t *testing.T) {
+	ffmpeg, ffprobe := managedTools(t)
+	cache := testCache(t)
+	dir := t.TempDir()
+	src := filepath.Join(dir, "ramp clip.mp4")
+	gen := exec.Command(ffmpeg, "-hide_banner", "-loglevel", "error", "-y",
+		"-f", "lavfi", "-i", "nullsrc=size=320x180:rate=10:duration=4,geq=lum='min(235,16+T*50)':cb=128:cr=128",
+		"-c:v", "libx264", "-preset", "ultrafast", "-qp", "0", "-pix_fmt", "yuv420p", src)
+	if out, err := gen.CombinedOutput(); err != nil {
+		t.Fatalf("generate: %v\n%s", err, out)
+	}
+	before := sha(t, src)
+	lumaAt := func(at float64) float64 { return 50 * at * 255 / 219 }
+	check := func(p string, w, h int, at float64) {
+		t.Helper()
+		s := probeFirstStream(t, ffprobe, p)
+		if s.Width != w || s.Height != h || s.CodecName != map[bool]string{true: "png", false: "mjpeg"}[strings.HasSuffix(p, ".png")] {
+			t.Errorf("%s: %s %dx%d, want %dx%d", filepath.Base(p), s.CodecName, s.Width, s.Height, w, h)
+		}
+		if at >= 0 {
+			if got := meanLuma(t, ffmpeg, p, 0, 0, w, h); math.Abs(got-lumaAt(at)) > 8 {
+				t.Errorf("%s: luma %.1f, want about %.1f", filepath.Base(p), got, lumaAt(at))
+			}
+		}
+	}
+
+	out := filepath.Join(dir, "frames")
+	r := runReal(t, cache, "image", src, "00:00:00", "00:00:01.250", "--output", out)
+	if r.err != nil {
+		t.Fatalf("%v\n%s", r.err, r.stderr)
+	}
+	check(filepath.Join(out, "ramp clip_00-00-00.jpg"), 320, 180, 0)
+	check(filepath.Join(out, "ramp clip_00-00-01-250.jpg"), 320, 180, 1.3)
+
+	r = runReal(t, cache, "image", src, "00:00:02", "--output", out, "--size", "100x100", "--mode", "fill", "--format", "png", "--suffix", "_sq")
+	if r.err != nil {
+		t.Fatalf("%v\n%s", r.err, r.stderr)
+	}
+	check(filepath.Join(out, "ramp clip_00-00-02_sq.png"), 100, 100, 2)
+	r = runReal(t, cache, "image", src, "00:00:02", "--output", out, "--size", "100x100", "--prefix", "fit-")
+	if r.err != nil {
+		t.Fatalf("%v\n%s", r.err, r.stderr)
+	}
+	check(filepath.Join(out, "fit-ramp clip_00-00-02.jpg"), 100, 56, 2)
+
+	r = runReal(t, cache, "image", src, "--random", "5", "--output", filepath.Join(dir, "random"))
+	if r.err != nil || len(strings.Fields(strings.ReplaceAll(r.stdout, " ", "_"))) != 5 {
+		t.Fatalf("random: %v\n%s\n%s", r.err, r.stdout, r.stderr)
+	}
+
+	// The rotated fixture is stored 320x240 and displayed 240x320.
+	rot := copyVideo(t, dir, "rotated.mp4", "rotated.mp4")
+	r = runReal(t, cache, "image", rot, "00:00:00", "--alongside")
+	if r.err != nil {
+		t.Fatalf("%v\n%s", r.err, r.stderr)
+	}
+	check(filepath.Join(dir, "rotated_00-00-00.jpg"), 240, 320, -1)
+
+	// A list mixing the local file and the same video by URL.
+	data, err := os.ReadFile(src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hits := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits++
+		w.Write(data)
+	}))
+	defer srv.Close()
+	list := filepath.Join(dir, "frames.tsv")
+	if err := os.WriteFile(list, []byte("ramp clip.mp4\t00:00:03\n"+
+		srv.URL+"/v/remote.mp4?k=SECRET\t00:00:01\n"+
+		srv.URL+"/v/remote.mp4?k=SECRET\t\n"+
+		"ramp clip.mp4\t00:00:09\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	bout := filepath.Join(dir, "batch")
+	r = runReal(t, cache, "image", "batch", list, "--output", bout)
+	if r.err == nil || r.err.Error() != "1 of 4 list lines failed" || !strings.Contains(r.stderr, "line 4: ramp clip.mp4: time 00:00:09 is outside the video") {
+		t.Errorf("batch: %v\n%s", r.err, r.stderr)
+	}
+	if strings.Contains(r.stdout+r.stderr, "SECRET") || hits != 1 {
+		t.Errorf("batch: query shown or %d downloads\n%s", hits, r.stderr)
+	}
+	check(filepath.Join(bout, "ramp clip_00-00-03.jpg"), 320, 180, 3)
+	check(filepath.Join(bout, "remote_00-00-01.jpg"), 320, 180, 1)
+
+	// cover writes only the cover, with the shared extraction.
+	r = runReal(t, cache, "cover", src, "00:00:01.500")
+	if r.err != nil {
+		t.Fatalf("%v\n%s", r.err, r.stderr)
+	}
+	check(filepath.Join(dir, "ramp clip_cover.jpg"), 320, 180, 1.5)
+	if _, err := os.Stat(filepath.Join(dir, "ramp clip_preview.mp4")); err == nil {
+		t.Error("cover wrote a preview")
+	}
+	// The cover is FFmpeg's own JPEG at -q:v 2, byte for byte, as is the
+	// preview cover at the same time.
+	direct := filepath.Join(t.TempDir(), "direct.jpg")
+	ref := exec.Command(ffmpeg, "-hide_banner", "-loglevel", "error", "-ss", "1.500", "-i", "file:"+src,
+		"-vf", "scale=w=round(iw*sar):h=ih,setsar=1", "-frames:v", "1", "-update", "1", "-q:v", "2", direct)
+	if out, err := ref.CombinedOutput(); err != nil {
+		t.Fatalf("direct cover: %v\n%s", err, out)
+	}
+	if sha(t, filepath.Join(dir, "ramp clip_cover.jpg")) != sha(t, direct) {
+		t.Error("cover differs from the direct FFmpeg JPEG")
+	}
+	pdir := t.TempDir()
+	pin := filepath.Join(pdir, "ramp.mp4")
+	if err := os.WriteFile(pin, data, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	r = runReal(t, cache, "preview", "--frames", "4", "--cover-at", "00:00:01.500", pin)
+	if r.err != nil {
+		t.Fatalf("%v\n%s", r.err, r.stderr)
+	}
+	if sha(t, filepath.Join(pdir, "ramp_cover.jpg")) != sha(t, direct) {
+		t.Error("preview cover differs from the direct FFmpeg JPEG")
+	}
+	// A random cover follows the preview rule: anywhere up to the last
+	// frame for this 4-second clip.
+	r = runReal(t, cache, "cover", "--json", "--overwrite", src)
+	var cres struct {
+		At float64 `json:"cover_at_seconds"`
+	}
+	if r.err != nil || json.Unmarshal([]byte(r.stdout), &cres) != nil || cres.At < 0 || cres.At > 3.9 {
+		t.Errorf("random cover: %v %s", r.err, r.stdout)
+	}
+	if sha(t, src) != before {
+		t.Error("the source video changed")
+	}
+}
+
+// quadrants names the colors at the centers of a cols x rows grid of an
+// image file: R, G, B, W, or ? for other colors.
+func quadrants(t *testing.T, p string, cols, rows int) string {
+	t.Helper()
+	data, err := os.ReadFile(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	img, err := imaging.Decode(data)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b := img.Pixels.Bounds()
+	out := ""
+	for r := range rows {
+		for c := range cols {
+			R, G, B, _ := img.Pixels.At(b.Min.X+(2*c+1)*b.Dx()/(2*cols), b.Min.Y+(2*r+1)*b.Dy()/(2*rows)).RGBA()
+			switch {
+			case R > 0xC000 && G > 0xC000 && B > 0xC000:
+				out += "W"
+			case R > 0xC000:
+				out += "R"
+			case G > 0xC000:
+				out += "G"
+			case B > 0xC000:
+				out += "B"
+			default:
+				out += "?"
+			}
+		}
+		out += "/"
+	}
+	return out
+}
+
+// TestIntegrationHEIC decodes synthetic HEIC files with the managed FFmpeg.
+// The picture has red, green, blue, and white quadrants, so the colors show
+// how it was rotated or mirrored.
+func TestIntegrationHEIC(t *testing.T) {
+	managedTools(t)
+	cache := testCache(t)
+	hevc, err := os.ReadFile(testdata("image", "quadrants-64x48.hevc"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	exif := testimages.PhoneEXIF(binary.BigEndian, 6)
+	build := func(o testimages.HEIFOptions) []byte {
+		o.HEVC, o.Width, o.Height = hevc, 64, 48
+		return testimages.HEIF(o)
+	}
+	dir := t.TempDir()
+	cases := []struct {
+		name string
+		opts testimages.HEIFOptions
+		size string
+		want string
+	}{
+		// Stored: RG over BW.
+		{"plain", testimages.HEIFOptions{Mirror: -1}, "64x48", "RG/BW/"},
+		{"exif_only", testimages.HEIFOptions{Mirror: -1, EXIF: exif}, "64x48", "RG/BW/"},
+		{"phone", testimages.HEIFOptions{Rotation: 270, Mirror: -1, EXIF: exif}, "48x64", "BR/WG/"},
+		{"rot180", testimages.HEIFOptions{Rotation: 180, Mirror: -1}, "64x48", "WB/GR/"},
+		{"mirror0", testimages.HEIFOptions{Mirror: 0}, "64x48", "BW/RG/"},
+		{"mirror1", testimages.HEIFOptions{Mirror: 1}, "64x48", "GR/WB/"},
+		{"rot90_mirror0", testimages.HEIFOptions{Rotation: 90, Mirror: 0}, "48x64", "RB/GW/"},
+		{"mirror0_rot90", testimages.HEIFOptions{Rotation: 90, Mirror: 0, MirrorFirst: true}, "48x64", "WG/BR/"},
+		{"thumbnail_item", testimages.HEIFOptions{Thumbnail: true, Rotation: 90, Mirror: -1}, "48x64", "GW/RB/"},
+	}
+	for _, c := range cases {
+		in := filepath.Join(dir, c.name+".heic")
+		data := build(c.opts)
+		if err := os.WriteFile(in, data, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		r := runReal(t, cache, "thumb", in, "--size", "64x64", "--format", "png", "--output", filepath.Join(dir, "out"))
+		if r.err != nil {
+			t.Fatalf("%s: %v\n%s", c.name, r.err, r.stderr)
+		}
+		p := filepath.Join(dir, "out", c.name+"_thumb.png")
+		s := probeFirstStream(t, ffprobeFor(t), p)
+		if got := fmt.Sprintf("%dx%d", s.Width, s.Height); got != c.size {
+			t.Errorf("%s: %s, want %s", c.name, got, c.size)
+		}
+		if got := quadrants(t, p, 2, 2); got != c.want {
+			t.Errorf("%s: colors %s, want %s", c.name, got, c.want)
+		}
+		if after, _ := os.ReadFile(in); !bytes.Equal(after, data) {
+			t.Errorf("%s: the source changed", c.name)
+		}
+	}
+
+	// Grids with an odd width, as phones write: the right column of the
+	// last tile is cropped, not the whole image rounded down. An alpha
+	// plane, alone or as a grid, gives transparency; its picture is the
+	// luma of the quadrants, so the red and blue corners are translucent.
+	odd := []struct {
+		name string
+		opts testimages.HEIFOptions
+		w, h int
+	}{
+		{"odd_grid", testimages.HEIFOptions{Grid: true, GridCrop: 1, Mirror: -1}, 127, 48},
+		{"odd_grid_rot", testimages.HEIFOptions{Grid: true, GridCrop: 1, Rotation: 270, Mirror: -1}, 48, 127},
+		{"alpha", testimages.HEIFOptions{Alpha: true, Mirror: -1}, 64, 48},
+		{"alpha_grid", testimages.HEIFOptions{Grid: true, GridCrop: 1, Alpha: true, Mirror: -1}, 127, 48},
+	}
+	var oddList strings.Builder
+	for _, c := range odd {
+		if err := os.WriteFile(filepath.Join(dir, c.name+".heic"), build(c.opts), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		oddList.WriteString(c.name + ".heic\n")
+	}
+	oddPath := filepath.Join(dir, "odd.txt")
+	if err := os.WriteFile(oddPath, []byte(oddList.String()), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	r := runReal(t, cache, "thumb", "batch", oddPath, "--size", "256x256", "--format", "png", "--output", filepath.Join(dir, "odd"), "--jsonl")
+	if r.err != nil {
+		t.Fatalf("odd sizes: %v\n%s", r.err, r.stderr)
+	}
+	recs := strings.Split(strings.TrimSpace(r.stdout), "\n")
+	for i, c := range odd {
+		var rec struct {
+			SourceWidth  int    `json:"source_width"`
+			SourceHeight int    `json:"source_height"`
+			Output       string `json:"output"`
+		}
+		if i >= len(recs) || json.Unmarshal([]byte(recs[i]), &rec) != nil {
+			t.Fatalf("%s: record %q", c.name, recs)
+		}
+		if rec.SourceWidth != c.w || rec.SourceHeight != c.h {
+			t.Errorf("%s: source %dx%d, want %dx%d", c.name, rec.SourceWidth, rec.SourceHeight, c.w, c.h)
+		}
+		data, _ := os.ReadFile(rec.Output)
+		img, err := imaging.Decode(data)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := img.HasTransparentPixels(); got != c.opts.Alpha {
+			t.Errorf("%s: transparent %v", c.name, got)
+		}
+		// The top left (red) corner is the first tile, right side up.
+		if rr, gg, bb, _ := img.Pixels.At(4, 4).RGBA(); c.name == "odd_grid" && (rr>>8 < 200 || gg>>8 > 60 || bb>>8 > 60) {
+			t.Errorf("%s: top left %v", c.name, img.Pixels.At(4, 4))
+		}
+	}
+
+	// A phone-style tile grid: 2x1 tiles of 64x48, rotated 90 degrees
+	// clockwise, with EXIF orientation 6 that must not rotate it again.
+	grid := build(testimages.HEIFOptions{Grid: true, Rotation: 270, Mirror: -1, EXIF: exif})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.Write(grid) }))
+	defer srv.Close()
+	gdir := t.TempDir()
+	local := filepath.Join(gdir, "IMG grid.jpg") // HEIC content, JPEG name
+	if err := os.WriteFile(local, grid, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range []struct {
+		args       []string
+		file, size string
+	}{
+		{[]string{"--size", "240x320"}, "IMG grid_thumb.jpg", "120x320"},
+		{[]string{"--size", "300x300", "--mode", "fill", "--format", "png"}, "IMG grid_thumb.png", "300x300"},
+	} {
+		r := runReal(t, cache, append([]string{"thumb", local, "--output", gdir}, c.args...)...)
+		if r.err != nil {
+			t.Fatalf("%v\n%s", r.err, r.stderr)
+		}
+		p := filepath.Join(gdir, c.file)
+		data, _ := os.ReadFile(p)
+		img, err := imaging.Decode(data)
+		if err != nil {
+			t.Fatal(err)
+		}
+		b := img.Pixels.Bounds()
+		if got := fmt.Sprintf("%dx%d", b.Dx(), b.Dy()); got != c.size || img.EXIF != nil || bytes.Contains(data, []byte("Exif")) || bytes.Contains(data, []byte("iPhone")) {
+			t.Errorf("%s: %s, EXIF %v", c.file, got, img.EXIF)
+		}
+	}
+	// The fit thumbnail shows both tiles rotated: BR/WG twice, top to bottom.
+	if got := quadrants(t, filepath.Join(gdir, "IMG grid_thumb.jpg"), 2, 4); got != "BR/WG/BR/WG/" {
+		t.Errorf("grid colors %s", got)
+	}
+
+	// URL and list sources, with a failing line.
+	list := filepath.Join(gdir, "sources.txt")
+	content := "IMG grid.jpg\n" + srv.URL + "/p/remote.HEIC?sig=SECRET\n\nmissing.heic\n"
+	if err := os.WriteFile(list, []byte(content), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	r = runReal(t, cache, "thumb", "batch", list, "--size", "100x100", "--output", filepath.Join(gdir, "batch"))
+	if r.err == nil || r.err.Error() != "1 of 3 list lines failed" || !strings.Contains(r.stderr, "line 4: missing.heic: file does not exist") ||
+		strings.Contains(r.stdout+r.stderr, "SECRET") {
+		t.Errorf("batch: %v\n%s\n%s", r.err, r.stdout, r.stderr)
+	}
+	if got := quadrants(t, filepath.Join(gdir, "batch", "remote_thumb.jpg"), 2, 4); got != "BR/WG/BR/WG/" {
+		t.Errorf("remote grid colors %s", got)
+	}
+	r = runReal(t, cache, "inspect", "--json", srv.URL+"/p/remote.HEIC?sig=SECRET")
+	if r.err != nil || !strings.Contains(r.stdout, `"display_width": 48`) || !strings.Contains(r.stdout, `"name": "GPSLatitude"`) {
+		t.Errorf("inspect URL: %v\n%s", r.err, r.stdout)
+	}
+}
+
+func ffprobeFor(t *testing.T) string {
+	_, ffprobe := managedTools(t)
+	return ffprobe
+}
+
+// managedTools returns the managed ffmpeg and ffprobe from the test cache.
+func managedTools(t *testing.T) (ffmpeg, ffprobe string) {
+	t.Helper()
+	root, _ := tools.DefaultCacheRoot(testCache(t))
+	var paths [2]string
+	for i, tool := range []string{tools.ToolFFmpeg, tools.ToolFFprobe} {
+		a, err := tools.LookupArtifact(tool, runtime.GOOS, runtime.GOARCH)
+		if err != nil {
+			t.Skip(err)
+		}
+		p, err := (&tools.Manager{Root: root, Artifact: a}).Ensure(t.Context())
+		if err != nil {
+			t.Fatal(err)
+		}
+		paths[i] = p
+	}
+	return paths[0], paths[1]
 }
 
 // parseRatio reads an FFprobe ratio such as "16:9".
@@ -590,10 +1156,23 @@ func parseRatio(s string) (float64, bool) {
 // overlayDarkArea counts dark pixels in the 120x30 region at the top-left of
 // a mosaic cell. On a white source that region holds the timestamp box, so
 // the count follows the overlay size in the mosaic.
-func overlayDarkArea(t *testing.T, ffmpeg, p string, x, y int) int {
+// firstThumb returns the position and size of the first frame in a mosaic,
+// below the header.
+func firstThumb(aspect float64, frames int) (x, y, w, h int) {
+	l := media.MosaicLayoutFor(aspect, frames)
+	x = (l.GridW-l.Cols*l.CellW)/2 + (l.CellW-l.ThumbW)/2
+	y = media.MosaicHeader + (l.GridH-l.Rows*l.CellH)/2 + (l.CellH-l.ThumbH)/2
+	return x, y, l.ThumbW, l.ThumbH
+}
+
+// overlayDarkArea counts the dark pixels of the timestamp box in the
+// region of 120x30 pixels times scale at x, y. Scale is the size of the
+// frame in the mosaic relative to a cell of the 10 by 10 grid.
+func overlayDarkArea(t *testing.T, ffmpeg, p string, x, y int, scale float64) int {
 	t.Helper()
+	w, h := int(math.Round(120*scale)), int(math.Round(30*scale))
 	out, err := exec.Command(ffmpeg, "-hide_banner", "-loglevel", "error", "-i", p,
-		"-vf", fmt.Sprintf("crop=120:30:%d:%d,format=gray", x, y),
+		"-vf", fmt.Sprintf("crop=%d:%d:%d:%d,format=gray", w, h, x, y),
 		"-frames:v", "1", "-f", "rawvideo", "-").Output()
 	if err != nil {
 		t.Fatalf("read overlay region of %s: %v", p, err)
